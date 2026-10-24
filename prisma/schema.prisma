@@ -1111,7 +1111,6 @@ enum EscrowStatus {
   OFFER_ACCEPTED
   PAYMENT_PENDING
   FUNDS_HELD
-  TRANSFER_PREP       // Seller completing security handoff checklist
   CREDENTIALS_SENT
   VERIFICATION_PENDING
   COMPLETED
@@ -1119,6 +1118,7 @@ enum EscrowStatus {
   REFUNDED
   CANCELLED
   EXPIRED
+  TRANSFER_PREP       // Seller completing security handoff checklist
 }
 
 // ============================================
