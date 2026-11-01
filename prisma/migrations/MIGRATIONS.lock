@@ -1,0 +1,5 @@
+# SYN-3C4 MIGRATIONS.lock v1
+# algo sha256
+# count 1
+# order C-byte-ascending by migration directory name
+2be77085095412e541ac34a1ce9543e6227b6307217eaf820bd73bc57ea5cf8e  0_init/migration.sql

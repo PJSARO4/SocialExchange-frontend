@@ -12,7 +12,18 @@
  * It uses `pg` (a production dependency) rather than the Prisma CLI, so it
  * cannot be defeated by a Prisma engine download failure.
  *
- *   node scripts/migration-preflight.mjs                 classify; exit 0 only on EMPTY or BASELINED
+ * A1 (Slice 2C, measured in evidence-a1-20261029T151330Z) added two things:
+ *   1. prisma/migrations/MIGRATIONS.lock is verified BEFORE any database is
+ *      contacted, because Prisma 5.22 was proved to execute a MODIFIED PENDING
+ *      migration and record the modified checksum — so the ledger cannot
+ *      establish the intended bytes of a pending migration; the repository must.
+ *   2. the verdict now comes from LEDGER/REPOSITORY RECONCILIATION rather than
+ *      from a frozen structural fingerprint, so the system survives years of
+ *      legitimate forward migrations. Structural equality after deploy is the
+ *      job of scripts/migration-postcheck.mjs.
+ *
+ *   node scripts/migration-preflight.mjs                 reconcile; exit 0 only on
+ *                                                        EMPTY, BASELINED or BASELINED_PENDING_FORWARD
  *   node scripts/migration-preflight.mjs --fingerprint-only   print records + digest, exit 0
  *   node scripts/migration-preflight.mjs --emit-tsv <dir>     write capture-shaped TSVs
  *   node scripts/migration-preflight.mjs --json               machine-readable verdict
@@ -24,8 +35,12 @@
  *   SYN3C4_BASELINE_FILE   OPTIONAL. When set and non-empty it is the ONLY
  *                  baseline path considered (A-SEM); its absence is a
  *                  fail-closed error, never a fall-back.
- *   SYN3C4_ORACLE_FINGERPRINT   expected SX_FINGERPRINT_v1 (hex). Required for
- *                  any classification other than EMPTY.
+ *   SYN3C4_ORACLE_FINGERPRINT   OPTIONAL CORROBORATION ONLY (A1). No state
+ *                  depends on it. When set and non-empty the structural
+ *                  fingerprint is computed and MUST match (ORACLE_MISMATCH,
+ *                  fail closed); when unset it is neither required nor
+ *                  consulted. The frozen oracle belongs to the one-time
+ *                  baseline cutover procedure, not to routine builds.
  *
  * Credentials are never printed. Only a redacted fingerprint is logged.
  */
@@ -34,6 +49,14 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+/* R1: ONE authoritative implementation of the security-critical shared rules.
+ * The deny-list, the URL rules, the migration-tree reader, the MIGRATIONS.lock
+ * format and the reconciliation state machine live in migration-common.mjs and
+ * are imported by the pre-gate, the post-gate and the lock generator alike. */
+import {
+  BASELINE_NAME, LEGACY_LEDGER, LOCK_NAME, PROCEED_STATES, RECONCILE_STATES,
+  parseUrl as parseUrlShared, reconcile, readTree, urlsAgree, verifyLock,
+} from './migration-common.mjs';
 
 const ARGV = process.argv.slice(2);
 const FLAG = (n) => ARGV.includes(n);
@@ -41,22 +64,8 @@ const OPT = (n) => { const i = ARGV.indexOf(n); return i >= 0 ? ARGV[i + 1] : un
 
 const INFRA_TABLES = new Set(['_prisma_migrations']);
 
-/* Preserved-evidence endpoints that this program must never address. Production
- * is NOT in this list: production is the legitimate target at cutover. The
- * certification harness applies its own, stricter, loopback-only guard. */
-const DENY_ENDPOINTS = {
-  'ep-wispy-salad-ai3q3pj6':    'DENY_SYN3C1_REHEARSAL',
-  'ep-broad-sea-aiyayyem':      'DENY_SYN3C3_ATTEMPT1',
-  'ep-snowy-resonance-aihia1q2':'DENY_SYN3C3_ATTEMPT2',
-};
-
-const LEGACY_LEDGER = {
-  '20260128211729_add_scalability_models': 0,
-  '20260619000000_add_transfer_prep':      0,
-  '20260619010000_add_saved_listings':     0,
-  '20260906000000_add_user_presence':      1,
-};
-const BASELINE_NAME = '0_init';
+/* DENY_ENDPOINTS, LEGACY_LEDGER (now checksum-pinned) and BASELINE_NAME are
+ * imported from migration-common.mjs so there is exactly one copy of each. */
 
 /* ===========================================================================
  * CANONICAL BASELINE HASH PIN  (Slice 2C Phase 1, Attempt #1 finding)
@@ -142,9 +151,13 @@ function checkBaselinePin() {
   return { sha256: actual, bytes: bytes.length, source: found.src, pinSource };
 }
 
-const STATES = ['EMPTY', 'LEGACY_LEDGER_AWAITING_CUTOVER', 'BASELINED', 'PARTIAL_SCHEMA',
-  'UNEXPECTED_SCHEMA', 'FAILED_MIGRATION_PRESENT', 'UNKNOWN_EXTRA_OBJECTS',
-  'ENUM_ORDER_MISMATCH', 'UNKNOWN'];
+/* The routine verdict comes from migration-common.mjs::reconcile(). The states
+ * and the PROCEED set are defined there, once, and were measured case by case on
+ * PostgreSQL 17.11 / Prisma 5.22.0 (MP1-MP18). The former fingerprint-based
+ * classifier is deliberately gone from the routine path: it could not survive a
+ * legitimate forward migration, which was Finding A1. The structural fingerprint
+ * itself remains available through --fingerprint-only for the one-time cutover
+ * procedure and for forensics. */
 
 function out(...a) { if (!FLAG('--json')) console.error(...a); }   /* logs -> stderr, so stdout carries only records/JSON */
 function die(code, detail = '', extra = {}) {
@@ -160,25 +173,29 @@ function die(code, detail = '', extra = {}) {
 }
 
 /* ------------------------------------------------------------------ URL ---- */
+/* The rules live in migration-common.mjs and RETURN their verdict; this gate
+ * turns a refusal into a fail-closed exit. */
 function parseUrl(raw, which) {
-  let u;
-  try { u = new URL(raw); } catch { die('BAD_URL', `${which} is not a URL`); }
-  if (!['postgres:', 'postgresql:'].includes(u.protocol)) die('BAD_PROTOCOL', which);
-  const host = (u.hostname || '').toLowerCase();
-  if (!host) die('NO_HOST', which);
-  const db = decodeURIComponent((u.pathname || '').replace(/^\//, ''));
-  if (!db) die('NO_DATABASE', which);
-  for (const [ep, code] of Object.entries(DENY_ENDPOINTS)) {
-    if (host.includes(ep) || (u.search || '').toLowerCase().includes(ep)) {
-      die(code, `${which} addresses a preserved-evidence endpoint`);
-    }
-  }
-  for (const [k, v] of u.searchParams) {
-    if (`${k}=${v}`.toLowerCase().includes('endpoint')) {
-      die('ENDPOINT_OVERRIDE_PRESENT', `${which} carries an options=endpoint override`);
-    }
-  }
-  return { host, port: u.port || '5432', db, label: host.split('.')[0], raw };
+  const r = parseUrlShared(raw, which);
+  if (!r.ok) die(r.code, r.detail);
+  return r;
+}
+
+/* ------------------------------------------------------------- manifest ---- */
+/* Verified BEFORE any database contact: the repository's own bytes are the
+ * authority over what a pending migration contains, and a build must not be
+ * allowed to trust a database while the repository itself is unverified. */
+function checkManifest() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const relDir = join('prisma', 'migrations');
+  const cands = [resolve(process.cwd(), relDir), resolve(here, '..', relDir)];
+  const dir = cands.find((d) => existsSync(d));
+  if (!dir) die('MIGRATIONS_DIR_MISSING', 'none of the candidates exist: ' + cands.join(' | '));
+  const v = verifyLock({ dir, pin: String(PINNED_BASELINE_SHA256).trim().toLowerCase() });
+  if (!v.ok) die(v.code, `${v.detail} — the repository migration tree is not what ${LOCK_NAME} pins`);
+  out(`[preflight] ${LOCK_NAME} OK — ${v.count} migration(s) pinned and byte-identical`);
+  const tree = readTree(dir);
+  return { dir, count: v.count, tree };
 }
 
 /* ----------------------------------------------------------- normalise ---- */
@@ -346,66 +363,15 @@ function buildRecords(r) {
 }
 const digestOf = (rec) => createHash('sha256').update(rec.join('\n') + '\n').digest('hex');
 
-/* ------------------------------------------------------------- classify --- */
-function classify({ records, digest, oracle, oracleRecords, ledger, appCount }) {
-  if (ledger.rows && ledger.rows.some((r) => r.finished === 'false' && r.rolled_back === 'false'))
-    return { state: 'FAILED_MIGRATION_PRESENT', detail: 'a ledger row has neither finished_at nor rolled_back_at' };
-
-  const ledgerNames = ledger.rows ? ledger.rows.map((r) => r.migration_name) : [];
-
-  if (appCount === 0) {
-    if (!ledger.present || ledgerNames.length === 0) return { state: 'EMPTY', detail: '0 application tables, no migration history' };
-    return { state: 'UNEXPECTED_SCHEMA', detail: `migration history present (${ledgerNames.length} row(s)) with 0 application tables — history claims a schema that does not exist` };
-  }
-  if (!oracle) return { state: 'UNKNOWN', detail: 'SYN3C4_ORACLE_FINGERPRINT not provided; cannot classify a non-empty database' };
-
-  if (digest === oracle) {
-    if (ledgerNames.includes(BASELINE_NAME)) {
-      /* BASELINED is explicit: the baseline row must be SUCCESSFUL and carry one
-       * of exactly two legitimate step counts, and we report which.
-       *   applied_steps_count = 1 -> EXECUTED  (empty database, SQL really ran)
-       *   applied_steps_count = 0 -> RESOLVED  (legacy cutover, history only)
-       * Anything else is UNKNOWN and fails closed. */
-      const row = ledger.rows.find((r2) => r2.migration_name === BASELINE_NAME);
-      if (row.finished !== 'true') return { state: 'UNKNOWN', detail: `${BASELINE_NAME} row has no finished_at` };
-      if (row.rolled_back === 'true') return { state: 'UNKNOWN', detail: `${BASELINE_NAME} row is rolled back` };
-      const steps = Number(row.applied_steps_count);
-      if (steps !== 0 && steps !== 1) return { state: 'UNKNOWN', detail: `${BASELINE_NAME} has applied_steps_count=${steps}; only 0 (RESOLVED) or 1 (EXECUTED) are legitimate` };
-      const origin = steps === 1 ? 'EXECUTED' : 'RESOLVED';
-      return { state: 'BASELINED', baselineOrigin: origin,
-               detail: `fingerprint matches oracle; ${BASELINE_NAME} recorded, successful, applied_steps_count=${steps} (${origin})` };
-    }
-    const legacyNames = Object.keys(LEGACY_LEDGER);
-    const sameSet = ledgerNames.length === legacyNames.length && legacyNames.every((n) => ledgerNames.includes(n));
-    const stepsOk = ledger.rows && ledger.rows.every((r) => {
-      const want = LEGACY_LEDGER[r.migration_name];
-      return want === undefined ? false : (want === 0 ? Number(r.applied_steps_count) === 0 : Number(r.applied_steps_count) > 0);
-    });
-    if (sameSet && stepsOk) return { state: 'LEGACY_LEDGER_AWAITING_CUTOVER', detail: 'structure matches oracle; ledger is the legacy four rows; baseline not yet recorded' };
-    return { state: 'UNKNOWN', detail: `structure matches oracle but the ledger is unrecognised (${ledgerNames.length} row(s))` };
-  }
-
-  /* fingerprint mismatch — characterise it, never tolerate it */
-  const oset = new Set(oracleRecords), dset = new Set(records);
-  const extra = records.filter((r) => !oset.has(r));
-  const missing = oracleRecords.filter((r) => !dset.has(r));
-  const onlyEnum = extra.every((r) => r.startsWith('ENUM\t')) && missing.every((r) => r.startsWith('ENUM\t')) && extra.length > 0;
-  if (onlyEnum) {
-    const vals = (r) => r.split('\t')[2].split(',').slice().sort().join(',');
-    const em = new Map(missing.map((r) => [r.split('\t')[1], r]));
-    const sameValueSets = extra.every((r) => { const o = em.get(r.split('\t')[1]); return o && vals(o) === vals(r); });
-    if (sameValueSets) return { state: 'ENUM_ORDER_MISMATCH', detail: `enum value ORDER differs for: ${extra.map((r) => r.split('\t')[1]).join(',')}` };
-  }
-  if (extra.length) return { state: 'UNKNOWN_EXTRA_OBJECTS', detail: `${extra.length} object(s) not in the oracle, e.g. ${extra.slice(0, 3).map((r) => r.split('\t').slice(0, 3).join(' ')).join(' | ')}` };
-  if (missing.length) return { state: 'PARTIAL_SCHEMA', detail: `${missing.length} oracle object(s) absent, e.g. ${missing.slice(0, 3).map((r) => r.split('\t').slice(0, 3).join(' ')).join(' | ')}` };
-  return { state: 'UNEXPECTED_SCHEMA', detail: 'fingerprint differs with no classifiable difference' };
-}
-
 /* ----------------------------------------------------------------- main --- */
 async function main() {
   /* The baseline hash pin is enforced FIRST — before any database contact and
    * long before `prisma migrate deploy` could run. */
   const baselinePin = checkBaselinePin();
+  /* ...and the repository manifest immediately after it, still before any
+   * database contact, so an unverified repository can never be used to trust a
+   * database. */
+  const manifest = checkManifest();
   const direct = process.env.DIRECT_URL;
   const pooled = process.env.DATABASE_URL;
   if (!direct && !pooled) die('NO_DATABASE_URL', 'neither DIRECT_URL nor DATABASE_URL is set');
@@ -413,10 +379,8 @@ async function main() {
   if (!direct) out('[warn] DIRECT_URL is not set; Prisma Migrate would use DATABASE_URL');
   if (direct && pooled) {
     const p = parseUrl(pooled, 'DATABASE_URL');
-    const norm = (h) => h.replace(/-pooler(?=\.)/, '');
-    if (norm(p.host) !== norm(target.host) || p.db !== target.db) {
-      die('URL_IDENTITY_MISMATCH', `DIRECT_URL and DATABASE_URL do not resolve to the same database (${target.label}/${target.db} vs ${p.label}/${p.db})`);
-    }
+    const agree = urlsAgree(target, p);
+    if (!agree.ok) die(agree.code, agree.detail);
   }
   out(`[preflight] target ${target.label} / ${target.db} (user and password withheld)`);
 
@@ -481,19 +445,33 @@ async function main() {
       await client.query('ROLLBACK'); await client.end(); process.exit(0);
     }
 
+    /* OPTIONAL CORROBORATION. No state depends on the oracle. If an operator
+     * sets it explicitly it becomes a hard requirement for that run, which is
+     * what the one-time cutover procedure uses; unset, it is not consulted. */
     const oracle = (process.env.SYN3C4_ORACLE_FINGERPRINT || '').trim().toLowerCase() || null;
-    let oracleRecords = [];
-    if (process.env.SYN3C4_ORACLE_RECORDS) {
-      const { readFileSync } = await import('node:fs');
-      oracleRecords = readFileSync(process.env.SYN3C4_ORACLE_RECORDS, 'utf8').split('\n').filter((l) => l && !l.startsWith('#'));
+    if (oracle && oracle !== digest) {
+      await client.query('ROLLBACK').catch(() => {});
+      die('ORACLE_MISMATCH', `SYN3C4_ORACLE_FINGERPRINT was set explicitly and the live structure does not match it`,
+          { fingerprint: digest, fingerprintV1: digestV1, appTables: app.size });
     }
-    verdict = classify({ records: rec2, digest, oracle, oracleRecords, ledger, appCount: app.size });
+    if (oracle) out('[preflight] optional oracle corroboration: MATCH');
+
+    /* THE VERDICT: repository migration set x _prisma_migrations ledger. */
+    verdict = reconcile({
+      tree: manifest.tree,
+      ledger,
+      appCount: app.size,
+      pin: String(PINNED_BASELINE_SHA256).trim().toLowerCase(),
+    });
+    verdict.manifestCount = manifest.count;
+    verdict.oracleCorroborated = Boolean(oracle);
     verdict.fingerprint = digest; verdict.fingerprintV1 = digestV1;
     verdict.ordinalDigest = digestOrd; verdict.appTables = app.size;
     verdict.baselineSha256 = baselinePin.sha256; verdict.baselinePinSource = baselinePin.pinSource;
     verdict.ledgerRows = ledger.rows ? ledger.rows.length : 0;
     verdict.historyOnlyRows = ledger.rows ? ledger.rows.filter((x) => Number(x.applied_steps_count) === 0).length : 0;
     verdict.orphans = ledger.rows ? ledger.rows.filter((x) => x.migration_name !== BASELINE_NAME && !(x.migration_name in LEGACY_LEDGER)).length : 0;
+    verdict.pendingForward = verdict.facts ? verdict.facts.pending.length : 0;
     await client.query('ROLLBACK');
   } finally {
     await client.end().catch(() => {});
@@ -504,13 +482,23 @@ async function main() {
   out(`[preflight] fingerprint ${verdict.fingerprint}`);
   out(`[preflight] STATE ${verdict.state} — ${verdict.detail}`);
 
-  const PROCEED = { EMPTY: 'migrate deploy will apply the baseline as SQL', BASELINED: 'migrate deploy may apply pending forward migrations' };
-  if (PROCEED[verdict.state]) {
+  out(`[preflight] manifest ${verdict.manifestCount} migration(s); pending forward ${verdict.pendingForward}`);
+  /* The PROCEED set is defined ONCE, in migration-common.mjs:
+   *   EMPTY                      migrate deploy will apply the baseline as SQL
+   *   BASELINED                  nothing pending; deploy is a no-op
+   *   BASELINED_PENDING_FORWARD  pinned forward migration(s) will be applied
+   * Nothing else proceeds, and LEGACY_LEDGER_AWAITING_CUTOVER never does. */
+  const PROCEED = {
+    EMPTY: 'migrate deploy will apply the baseline as SQL',
+    BASELINED: 'no pending migrations; migrate deploy is a no-op',
+    BASELINED_PENDING_FORWARD: 'migrate deploy will apply the pinned pending migration(s)',
+  };
+  if (PROCEED_STATES.has(verdict.state) && PROCEED[verdict.state]) {
     if (FLAG('--json')) console.log(JSON.stringify({ ok: true, ...verdict }));
     else out(`[preflight] PROCEED — ${PROCEED[verdict.state]}`);
     process.exit(0);
   }
-  if (!STATES.includes(verdict.state)) verdict.state = 'UNKNOWN';
+  if (!RECONCILE_STATES.includes(verdict.state)) verdict.state = 'UNKNOWN';
   /* carry every diagnostic the inspection produced, so a refusal is as
    * interpretable as a proceed */
   die(verdict.state, verdict.detail + ' — FAIL CLOSED; no history or schema was modified', {
@@ -519,6 +507,8 @@ async function main() {
     ledgerRows: verdict.ledgerRows, historyOnlyRows: verdict.historyOnlyRows,
     orphans: verdict.orphans, baselineOrigin: verdict.baselineOrigin || null,
     baselineSha256: verdict.baselineSha256, baselinePinSource: verdict.baselinePinSource,
+    manifestCount: verdict.manifestCount, pendingForward: verdict.pendingForward,
+    facts: verdict.facts || null,
   });
 }
 
